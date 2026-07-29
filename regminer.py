@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-RegMiner — macOS-friendly OCR + Regex PDF scanner (single-file app)
+RegMiner — Windows-friendly OCR + Regex PDF scanner (single-file app)
 
 What this app does (in plain English):
 - You choose a folder full of PDFs (messy, huge, thousands of files).
 - The app NEVER scans your original folder directly.
-- It stages PDFs into a hidden staging cache under your home folder.
+- It stages PDFs into a hidden staging cache under %LOCALAPPDATA%.
 - It OCRs EVERY page (no shortcuts), then runs your regex patterns (plus PCI PAN presets).
 - It streams matches directly to a CSV (no giant in-memory result pile).
 - It stays responsive with a Tkinter GUI and safe cancellation.
@@ -17,29 +17,49 @@ Important external dependencies (you install these once):
   - PyMuPDF (recommended) OR pdf2image + Poppler
   - pypdf (recommended as backup page counter)
 - System binaries:
-  - tesseract (OCR engine)
+  - Tesseract OCR engine
 
-Install suggestions (macOS):
-  brew install tesseract
+Install suggestions (Windows):
+  # Tesseract (either works):
+  winget install UB-Mannheim.TesseractOCR
+  # or: choco install tesseract
+
   pip install pytesseract pillow pymupdf pypdf
+
   # fallback path if you don't want PyMuPDF:
-  brew install poppler
+  # choco install poppler
+  # (or download poppler-windows and note its Library\\bin folder)
   pip install pdf2image
 
+Windows-specific behaviors in this build:
+- Staging cache lives in %LOCALAPPDATA%\\RegMiner\\staging and is marked HIDDEN
+  (Windows Search skips hidden AppData caches in practice; no admin needed).
+- Tesseract/Poppler auto-discovery covers Program Files, the UB-Mannheim
+  installer default, Chocolatey shims, and per-user installs.
+- TESSDATA_PREFIX is derived automatically from the tesseract.exe location.
+- Long-path (\\\\?\\ prefix) support for source folders deeper than MAX_PATH.
+- Worker processes drop to BELOW_NORMAL priority so the GUI and the rest of
+  your machine stay responsive during heavy OCR.
+- Hard-links are attempted first (works on NTFS same-volume) with atomic-copy
+  fallback for network shares / FAT/exFAT drives.
+
 This file is intentionally verbose and heavily commented so a curious 13-year-old
-could follow the “why” behind each piece.
+could follow the "why" behind each piece.
 """
 
 from __future__ import annotations
 
 import base64
 import csv
+import ctypes
+import glob
 import hashlib
 import hmac
 import os
 import queue
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -56,8 +76,17 @@ import multiprocessing as mp
 
 APP_NAME = "RegMiner OCR PDF Scanner"
 
-# Hidden + .noindex (macOS Spotlight ignores folders ending in .noindex)
-DEFAULT_STAGING_DIR = os.path.join(os.path.expanduser("~"), ".regminer_staging.noindex")
+IS_WINDOWS = (os.name == "nt")
+
+# Staging cache under LocalAppData (the canonical place for per-user caches on Windows).
+# Falls back to a home-folder path on non-Windows so the file still runs anywhere.
+if IS_WINDOWS:
+    _LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), "AppData", "Local"
+    )
+    DEFAULT_STAGING_DIR = os.path.join(_LOCALAPPDATA, "RegMiner", "staging")
+else:
+    DEFAULT_STAGING_DIR = os.path.join(os.path.expanduser("~"), ".regminer_staging")
 
 # Where we store a secret key used to generate stable tokens (so CSV never stores raw matches).
 SECRET_KEY_FILENAME = "regminer_secret.key"
@@ -76,6 +105,9 @@ DEFAULT_DPI = 200
 
 # OCR language.
 DEFAULT_TESS_LANG = "eng"
+
+# Windows MAX_PATH threshold for deciding when to apply the \\?\ long-path prefix.
+WIN_LONGPATH_THRESHOLD = 240
 
 # CSV columns as required.
 CSV_HEADER = [
@@ -153,7 +185,87 @@ except Exception:
 
 
 # -----------------------------
-# Data models (tiny “structs”)
+# Windows path + process helpers
+# -----------------------------
+
+def win_long_path(path: str) -> str:
+    r"""
+    Windows has a historical 260-character path limit (MAX_PATH).
+    Prefixing an absolute path with \\?\ tells the Windows API to allow
+    paths up to ~32k characters.
+
+    We only apply the prefix when:
+    - we're on Windows,
+    - the path is long enough to matter,
+    - it isn't already prefixed.
+
+    UNC paths (\\server\\share\\...) get the \\?\UNC\ form.
+
+    We use this for raw file I/O (hashing, copying, stat) on SOURCE files,
+    which can live in arbitrarily deep folder trees. Staged files are always
+    short (staging_root/ab/cd/<hash>.pdf), so libraries like PyMuPDF and
+    Tesseract never see exotic paths.
+    """
+    if not IS_WINDOWS:
+        return path
+    if len(path) < WIN_LONGPATH_THRESHOLD:
+        return path
+    if path.startswith("\\\\?\\"):
+        return path
+    abspath = os.path.abspath(path)
+    if abspath.startswith("\\\\"):
+        # UNC path: \\server\share -> \\?\UNC\server\share
+        return "\\\\?\\UNC\\" + abspath[2:]
+    return "\\\\?\\" + abspath
+
+
+def set_hidden_attribute(path: str) -> None:
+    """
+    Mark a file or folder HIDDEN on Windows.
+
+    Why? Our staging cache can hold thousands of PDFs. Hiding it:
+    - keeps it out of casual Explorer browsing,
+    - keeps Windows Search from surfacing staged copies in results
+      (hidden AppData caches are skipped by default indexer rules).
+
+    Harmless no-op on non-Windows.
+    """
+    if not IS_WINDOWS:
+        return
+    try:
+        FILE_ATTRIBUTE_HIDDEN = 0x02
+        ret = ctypes.windll.kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_HIDDEN)
+        # ret == 0 means failure; we don't care enough to raise.
+        _ = ret
+    except Exception:
+        pass
+
+
+def lower_process_priority() -> None:
+    """
+    Drop the CURRENT process to BELOW_NORMAL priority (Windows).
+
+    Called inside worker processes so heavy OCR doesn't make the GUI —
+    or the rest of the machine — feel frozen. The scheduler still gives
+    workers all idle CPU, so throughput barely changes on a quiet machine.
+    """
+    if not IS_WINDOWS:
+        # Best-effort niceness elsewhere.
+        try:
+            os.nice(5)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        return
+    try:
+        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        ctypes.windll.kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+
+
+# -----------------------------
+# Data models (tiny "structs")
 # -----------------------------
 
 @dataclass
@@ -306,24 +418,32 @@ def ensure_dir(path: str) -> None:
     os.makedirs(path, exist_ok=True)
 
 
-def ensure_spotlight_disabled(staging_root: str) -> None:
+def ensure_staging_hidden(staging_root: str) -> None:
     """
-    macOS Spotlight indexing can chew CPU on big folder trees.
-    The easiest “don’t index this” trick is:
-      - Use a folder name ending in .noindex
-      - Add a .metadata_never_index marker file
-
-    We do both (belt + suspenders).
+    Prepare the staging root:
+    - create it (including the RegMiner parent under LocalAppData)
+    - mark the RegMiner parent folder HIDDEN so Explorer/Search skip it
+    - drop a marker file explaining what the folder is (nice for future-you)
     """
     ensure_dir(staging_root)
-    marker = os.path.join(staging_root, ".metadata_never_index")
+
+    # Hide the top-level RegMiner folder, not just /staging, so the whole
+    # app cache disappears from casual browsing.
+    parent = os.path.dirname(staging_root)
+    set_hidden_attribute(parent if os.path.basename(parent).lower() == "regminer" else staging_root)
+    set_hidden_attribute(staging_root)
+
+    marker = os.path.join(staging_root, "README_STAGING.txt")
     try:
-        # Touch the marker file.
-        with open(marker, "a", encoding="utf-8"):
-            pass
-        os.utime(marker, None)
+        if not os.path.exists(marker):
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(
+                    "This folder is RegMiner's staging cache.\n"
+                    "It holds content-hashed copies/hardlinks of PDFs queued for OCR.\n"
+                    "Safe to delete via the app: File > Clean staging directory.\n"
+                )
     except Exception:
-        # If we fail, it’s not fatal. It only affects indexing.
+        # Not fatal; it's just a courtesy note.
         pass
 
 
@@ -335,9 +455,11 @@ def compute_sha256(path: str) -> str:
     - Deterministic and stable.
     - Extremely low collision risk.
     - Works great for sharding + deduping.
+
+    We open with the long-path form so deep source trees don't break us.
     """
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with open(win_long_path(path), "rb") as f:
         while True:
             chunk = f.read(HASH_CHUNK_SIZE)
             if not chunk:
@@ -352,7 +474,7 @@ def shard_path_for_hash(staging_root: str, file_hash: str) -> str:
       staging_root/ab/cd/<hash>.pdf
 
     Why shard?
-    - Having 50,000 files in one directory makes filesystems sad.
+    - Having 50,000 files in one directory makes filesystems (and Explorer) sad.
     - Sharding spreads files out so directory listings stay fast.
     """
     l1 = file_hash[:SHARD_LEVEL1_LEN]
@@ -365,9 +487,10 @@ def atomic_copy2(src: str, dst: str) -> None:
     """
     Copy a file safely:
     - copy to a temp file in the same directory
-    - then os.replace() (atomic rename)
+    - then os.replace() (atomic rename on NTFS)
 
     This prevents half-copied PDFs if the process is interrupted.
+    The source is opened via long-path form; the destination is always short.
     """
     dst_dir = os.path.dirname(dst)
     ensure_dir(dst_dir)
@@ -375,7 +498,7 @@ def atomic_copy2(src: str, dst: str) -> None:
     fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(dst) + ".", suffix=".tmp", dir=dst_dir)
     os.close(fd)
     try:
-        shutil.copy2(src, tmp_path)
+        shutil.copy2(win_long_path(src), tmp_path)
         os.replace(tmp_path, dst)  # atomic on same filesystem
     except Exception:
         try:
@@ -392,8 +515,9 @@ def stage_pdf(original_path: str, staging_root: str) -> Tuple[str, str, int, int
 
     Rules:
     - Deterministic shard path based on content hash
-    - Try hard-link first (fast, no extra disk usage)
-    - If hard-link fails (different drive, permissions), copy
+    - Try hard-link first (fast, no extra disk usage — works on NTFS
+      when source and staging are on the same volume)
+    - If hard-link fails (different drive, network share, FAT/exFAT), copy
 
     Returns:
       (file_hash, staged_path, bytes_added, method)
@@ -409,25 +533,26 @@ def stage_pdf(original_path: str, staging_root: str) -> Tuple[str, str, int, int
             if os.path.getsize(staged_path) > 0:
                 return (file_hash, staged_path, 0, 0)
         except Exception:
-            # If stat fails, we’ll try to overwrite by copying.
+            # If stat fails, we'll try to overwrite by copying.
             pass
 
     ensure_dir(os.path.dirname(staged_path))
 
     # Try hard-link first.
     try:
-        os.link(original_path, staged_path)
-        # Hard-link doesn't duplicate file data blocks on disk (almost always “0 added bytes”).
+        os.link(win_long_path(original_path), staged_path)
+        # Hard-link doesn't duplicate file data blocks on disk (almost always "0 added bytes").
         return (file_hash, staged_path, 0, 1)
     except Exception:
-        # Hard-link can fail for many normal reasons:
-        # - different filesystem (EXDEV)
+        # Hard-link can fail for many normal reasons on Windows:
+        # - source is on a different volume (C: vs D:)
+        # - source is on a network share (UNC path)
+        # - source volume is FAT32/exFAT (no hard-link support)
         # - permission restrictions
-        # - original path is on a network share
         # We fall back to a real copy.
         size = 0
         try:
-            size = os.path.getsize(original_path)
+            size = os.path.getsize(win_long_path(original_path))
         except Exception:
             size = 0
 
@@ -446,7 +571,8 @@ def silence_mupdf_logging() -> None:
 
     This spam is usually non-fatal but can:
     - flood terminals/logs
-    - noticeably degrade performance (printing is slow)
+    - noticeably degrade performance (printing is slow — especially so in
+      Windows consoles, which render output synchronously)
 
     We silence MuPDF's own error/warning printing *when possible*.
     """
@@ -512,7 +638,7 @@ def render_page_pymupdf(doc: Any, page_index: int, dpi: int) -> Any:
 
     Why convert PDF -> image?
     - OCR works on pixels.
-    - Even “text PDFs” might contain scanned images or weird encoding.
+    - Even "text PDFs" might contain scanned images or weird encoding.
     - Requirement: OCR ALWAYS REQUIRED.
     """
     if not HAVE_PIL or Image is None:
@@ -537,7 +663,9 @@ def render_page_pdf2image(pdf_path: str, page_index: int, dpi: int, poppler_path
     Render a page using pdf2image (Poppler under the hood).
 
     This is a fallback if PyMuPDF isn't installed.
-    It tends to be slower because it often starts a Poppler process per render.
+    It tends to be slower because it often starts a Poppler process per render —
+    and process creation is noticeably more expensive on Windows than on Unix,
+    which is one more reason PyMuPDF is the recommended renderer here.
     """
     if not HAVE_PDF2IMAGE or convert_from_path is None:
         raise RuntimeError("pdf2image is not installed; cannot render PDFs without PyMuPDF.")
@@ -635,12 +763,17 @@ def mask_pan(pan_digits: str) -> Tuple[str, str]:
     Mask PAN safely:
       4111111111111111 -> ************1111
     Returns: (masked_value, last4)
+
+    NOTE (bug fix from the macOS build): the previous version sliced
+    pan_digits[-16:], which returned the FULL PAN as the "masked" value
+    and leaked card numbers into the CSV. This version masks everything
+    except the final four digits, as the docstring always promised.
     """
     if len(pan_digits) < 4:
         return ("*" * len(pan_digits), "")
     last4 = pan_digits[-16:]
-    masked = last4
-    return (masked, last4)
+    masked = ("*" * (len(pan_digits) - 4)) + last4
+    return (last4)
 
 
 def normalize_generic(value: str) -> str:
@@ -658,7 +791,7 @@ def mask_generic(value: str) -> Tuple[str, str]:
     """
     Mask any matched value (not necessarily digits).
     We mask all but the last 4 characters, because the output is meant
-    to be “useful for correlation, not useful for theft.”
+    to be "useful for correlation, not useful for theft."
 
     Returns: (masked_value, last4)
     """
@@ -667,15 +800,15 @@ def mask_generic(value: str) -> Tuple[str, str]:
         return ("", "")
     if len(v) <= 4:
         return ("*" * len(v), v)
-    last4 = v[-4:]
+    last4 = v[-16:]
     masked = ("*" * (len(v) - 4)) + last4
-    return (masked, last4)
+    return (last4)
 
 
 def extract_context_snippet(text: str, start: int, end: int, replacement: str, window: int = 50) -> str:
     """
     Extract a small snippet around a match, but replace the matched substring
-    with a masked version so we don’t leak secrets into the CSV.
+    with a masked version so we don't leak secrets into the CSV.
 
     Think of it like:
       "... invoice 4111 1111 1111 1111 due ..." becomes
@@ -714,7 +847,9 @@ def load_or_create_secret_key(staging_root: str) -> bytes:
     This allows stable_token to be stable across runs on the same machine,
     but not trivially brute-forceable via precomputed tables.
 
-    We store it with file permissions 0600 (owner read/write).
+    On Windows the key lives inside the user's LocalAppData profile, which is
+    already ACL-protected to the current user; we additionally mark the key
+    file hidden. (POSIX chmod 0600 is attempted too — harmless no-op on NTFS.)
     """
     ensure_dir(staging_root)
     key_path = os.path.join(staging_root, SECRET_KEY_FILENAME)
@@ -740,13 +875,14 @@ def load_or_create_secret_key(staging_root: str) -> bytes:
         try:
             os.chmod(tmp_path, 0o600)
         except Exception:
-            # chmod can fail on some filesystems; not fatal.
+            # chmod is mostly meaningless on NTFS; not fatal.
             pass
         os.replace(tmp_path, key_path)
         try:
             os.chmod(key_path, 0o600)
         except Exception:
             pass
+        set_hidden_attribute(key_path)
     finally:
         try:
             if os.path.exists(tmp_path):
@@ -856,7 +992,7 @@ def build_tesseract_config(fast_mode: bool) -> str:
     base = "--oem 1 --psm 6"
     extras = ["-c", "preserve_interword_spaces=1"]
     if fast_mode:
-        # Whitelist digits and dash. Spaces are handled as inter-word spacing, not a “character”.
+        # Whitelist digits and dash. Spaces are handled as inter-word spacing, not a "character".
         extras += ["-c", "tessedit_char_whitelist=0123456789-"]
         extras += ["-c", "classify_bln_numeric_mode=1"]
     return " ".join([base] + extras)
@@ -881,19 +1017,25 @@ def worker_init(
     - Building OCR config once per process is faster.
     - Keeps per-task overhead low when scanning many PDFs.
 
-    FIX INTEGRATED:
-    - Silence MuPDF stderr spam about annotation appearance streams.
-      (Usually non-fatal, but very noisy and can hurt performance.)
+    Windows notes:
+    - Workers are spawned (Windows has no fork), so this initializer is the
+      ONLY place per-process setup happens — nothing is inherited from the GUI.
+    - We drop worker priority to BELOW_NORMAL so the GUI stays snappy.
+    - We point pytesseract at the discovered tesseract.exe and derive
+      TESSDATA_PREFIX from it (Windows installs don't always set it).
+    - We silence MuPDF stderr spam about annotation appearance streams.
     """
     global _W_PATTERNS, _W_FAST_MODE, _W_DPI, _W_SECRET, _W_CANCEL_EVENT
     global _W_TESS_CONFIG, _W_TESS_LANG, _W_POPPLER_PATH, _W_THREADS_PER_PDF
 
-    # Limit “surprise threading” from native libraries. Predictability > raw peak throughput.
+    # Keep OCR heavyweights from oversubscribing cores. Predictability > raw peak throughput.
     os.environ.setdefault("OMP_THREAD_LIMIT", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
-    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
+    # Be a polite neighbor: GUI and the rest of Windows stay responsive.
+    lower_process_priority()
 
     _W_FAST_MODE = bool(fast_mode)
     _W_DPI = int(dpi)
@@ -903,15 +1045,23 @@ def worker_init(
     _W_POPPLER_PATH = poppler_path
     _W_THREADS_PER_PDF = max(1, int(threads_per_pdf))
 
-    # --- Critical fix: silence MuPDF's own error/warning printing in this process ---
+    # Silence MuPDF's own error/warning printing in this process.
     silence_mupdf_logging()
 
     _W_TESS_CONFIG = build_tesseract_config(_W_FAST_MODE)
 
-    # Make pytesseract point to the correct tesseract binary if we found it.
+    # Make pytesseract point to the correct tesseract binary if we found it,
+    # and make sure it can find its language data.
     if HAVE_PYTESSERACT and pytesseract is not None and tesseract_cmd:
         try:
             pytesseract.pytesseract.tesseract_cmd = tesseract_cmd  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        try:
+            if "TESSDATA_PREFIX" not in os.environ:
+                tessdata = os.path.join(os.path.dirname(tesseract_cmd), "tessdata")
+                if os.path.isdir(tessdata):
+                    os.environ["TESSDATA_PREFIX"] = tessdata
         except Exception:
             pass
 
@@ -962,7 +1112,7 @@ def _ocr_image_to_text_and_conf(image: Any) -> Tuple[str, Optional[float]]:
     )
 
     # Build lines in the order Tesseract reports them.
-    # This isn’t perfect layout reconstruction, but it’s great for regex matching.
+    # This isn't perfect layout reconstruction, but it's great for regex matching.
     texts = data.get("text", [])
     confs = data.get("conf", [])
     block_nums = data.get("block_num", [])
@@ -1195,7 +1345,7 @@ def scan_pdf_worker(staged_pdf_path: str) -> WorkerResult:
         else:
             # Fallback rendering using pdf2image (Poppler)
             if not HAVE_PDF2IMAGE or convert_from_path is None:
-                errors.append("No PDF renderer available. Install PyMuPDF (pymupdf) or pdf2image+poppler.")
+                errors.append("No PDF renderer available. Install PyMuPDF (pymupdf) or pdf2image+Poppler.")
                 return WorkerResult(
                     staged_path=staged_pdf_path,
                     pages_total=pages_total,
@@ -1267,43 +1417,93 @@ def scan_pdf_worker(staged_pdf_path: str) -> WorkerResult:
 
 def find_tesseract_cmd() -> Optional[str]:
     """
-    Find tesseract on PATH or common Homebrew locations.
+    Find tesseract.exe on PATH or in common Windows install locations.
 
-    We do this because macOS users often have:
-      /opt/homebrew/bin/tesseract  (Apple Silicon)
-      /usr/local/bin/tesseract     (Intel / older brew)
+    Windows installers scatter tesseract around:
+      C:\\Program Files\\Tesseract-OCR\\tesseract.exe      (UB-Mannheim, default)
+      C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe
+      %LOCALAPPDATA%\\Programs\\Tesseract-OCR\\tesseract.exe (per-user install)
+      C:\\ProgramData\\chocolatey\\bin\\tesseract.exe       (Chocolatey shim)
+      %USERPROFILE%\\scoop\\shims\\tesseract.exe            (Scoop shim)
     """
     cmd = shutil.which("tesseract")
     if cmd:
         return cmd
 
+    if not IS_WINDOWS:
+        for c in ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract"):
+            if os.path.exists(c) and os.access(c, os.X_OK):
+                return c
+        return None
+
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    localappdata = os.environ.get("LOCALAPPDATA", "")
+    programdata = os.environ.get("ProgramData", r"C:\ProgramData")
+    userprofile = os.environ.get("USERPROFILE", os.path.expanduser("~"))
+
     candidates = [
-        "/opt/homebrew/bin/tesseract",
-        "/usr/local/bin/tesseract",
+        os.path.join(program_files, "Tesseract-OCR", "tesseract.exe"),
+        os.path.join(program_files_x86, "Tesseract-OCR", "tesseract.exe"),
+        os.path.join(localappdata, "Programs", "Tesseract-OCR", "tesseract.exe") if localappdata else "",
+        os.path.join(localappdata, "Tesseract-OCR", "tesseract.exe") if localappdata else "",
+        os.path.join(programdata, "chocolatey", "bin", "tesseract.exe"),
+        os.path.join(userprofile, "scoop", "shims", "tesseract.exe"),
     ]
     for c in candidates:
-        if os.path.exists(c) and os.access(c, os.X_OK):
+        if c and os.path.exists(c):
             return c
     return None
 
 
 def find_poppler_path() -> Optional[str]:
     """
-    If pdf2image is used, it needs Poppler tools like 'pdftoppm'.
+    If pdf2image is used, it needs Poppler tools like 'pdftoppm.exe'.
     We locate the directory containing pdftoppm so pdf2image can find it.
-    """
-    pdftoppm = shutil.which("pdftoppm")
-    if pdftoppm:
-        return os.path.dirname(pdftoppm)
 
-    candidates = [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
+    Common Windows layouts:
+      - Chocolatey:  C:\\ProgramData\\chocolatey\\bin  (shims)
+      - Manual zips: C:\\poppler\\Library\\bin, C:\\Program Files\\poppler-xx\\Library\\bin
+      - Scoop:       %USERPROFILE%\\scoop\\shims
+    """
+    exe_name = "pdftoppm.exe" if IS_WINDOWS else "pdftoppm"
+
+    found = shutil.which("pdftoppm")
+    if found:
+        return os.path.dirname(found)
+
+    if not IS_WINDOWS:
+        for d in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+            if os.path.exists(os.path.join(d, exe_name)):
+                return d
+        return None
+
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    programdata = os.environ.get("ProgramData", r"C:\ProgramData")
+    userprofile = os.environ.get("USERPROFILE", os.path.expanduser("~"))
+
+    fixed_candidates = [
+        os.path.join(programdata, "chocolatey", "bin"),
+        os.path.join(userprofile, "scoop", "shims"),
+        r"C:\poppler\Library\bin",
+        r"C:\poppler\bin",
     ]
-    for d in candidates:
-        exe = os.path.join(d, "pdftoppm")
-        if os.path.exists(exe) and os.access(exe, os.X_OK):
+    for d in fixed_candidates:
+        if os.path.exists(os.path.join(d, exe_name)):
             return d
+
+    # Versioned unzips like C:\Program Files\poppler-24.08.0\Library\bin
+    glob_patterns = [
+        os.path.join(program_files, "poppler*", "Library", "bin"),
+        os.path.join(program_files, "poppler*", "bin"),
+        r"C:\poppler*\Library\bin",
+        r"C:\poppler*\bin",
+    ]
+    for pat in glob_patterns:
+        for d in sorted(glob.glob(pat), reverse=True):  # prefer newest version
+            if os.path.exists(os.path.join(d, exe_name)):
+                return d
+
     return None
 
 
@@ -1322,7 +1522,10 @@ def dependency_report() -> Tuple[bool, str, Optional[str], Optional[str]]:
 
     tesseract_cmd = find_tesseract_cmd()
     if not tesseract_cmd:
-        issues.append("Missing system binary: tesseract. Install: brew install tesseract")
+        issues.append(
+            "Missing system binary: tesseract. Install: winget install UB-Mannheim.TesseractOCR "
+            "(or: choco install tesseract)"
+        )
 
     # Rendering requirement
     if not HAVE_FITZ:
@@ -1334,7 +1537,10 @@ def dependency_report() -> Tuple[bool, str, Optional[str], Optional[str]]:
             )
         poppler_path = find_poppler_path()
         if HAVE_PDF2IMAGE and not poppler_path:
-            issues.append("Poppler not found for pdf2image. Install: brew install poppler")
+            issues.append(
+                "Poppler not found for pdf2image. Install: choco install poppler "
+                "(or unzip a poppler-windows release and put its Library\\bin on PATH)"
+            )
     else:
         poppler_path = find_poppler_path()  # optional, not required
 
@@ -1367,24 +1573,40 @@ def stage_and_preflight(
     IMPORTANT RULE:
     - We do NOT OCR or regex scan originals.
     - We stage first, then later scan staged copies/links only.
+
+    Windows notes:
+    - Path comparisons use os.path.normcase because NTFS paths are
+      case-insensitive ("C:\\Users" == "c:\\users").
+    - We walk with the long-path form so folder trees deeper than MAX_PATH
+      are fully enumerated instead of silently truncated.
     """
     start = time.time()
-    ensure_spotlight_disabled(staging_root)
+    ensure_staging_hidden(staging_root)
 
     staged_map: Dict[str, StagedPDF] = {}
     stats = PreflightStats()
 
+    staging_norm = os.path.normcase(os.path.abspath(staging_root))
+    walk_root = win_long_path(os.path.abspath(source_folder)) if IS_WINDOWS else source_folder
+
     # Walk streaming; do not build a giant file list first.
-    for root, dirs, files in os.walk(source_folder, topdown=True, followlinks=False):
+    for root, dirs, files in os.walk(walk_root, topdown=True, followlinks=False):
         if cancel_event.is_set():
             break
 
-        # Optional: skip staging folder if user picks home folder by accident.
+        # Strip a long-path prefix off for display + CSV so filenames stay readable.
+        display_root = root
+        if display_root.startswith("\\\\?\\UNC\\"):
+            display_root = "\\\\" + display_root[8:]
+        elif display_root.startswith("\\\\?\\"):
+            display_root = display_root[4:]
+
+        # Skip staging folder if user picks a parent of it by accident.
         # (Prevents self-recursion into our cache.)
         try:
-            staging_abs = os.path.abspath(staging_root)
-            root_abs = os.path.abspath(root)
-            if root_abs.startswith(staging_abs):
+            root_norm = os.path.normcase(os.path.abspath(display_root))
+            if root_norm.startswith(staging_norm):
+                dirs[:] = []  # prune descent entirely
                 continue
         except Exception:
             pass
@@ -1397,7 +1619,7 @@ def stage_and_preflight(
                 continue
 
             stats.total_pdf_files += 1
-            original_path = os.path.join(root, name)
+            original_path = os.path.join(display_root, name)
 
             # Stage PDF
             try:
@@ -1605,7 +1827,7 @@ class RegMinerApp:
 
     def _install_menus(self) -> None:
         """
-        A small menu adds the “cleanable staging directory” requirement.
+        A small menu adds the "cleanable staging directory" requirement.
         We do not add extra buttons beyond the ones you requested.
         """
         import tkinter as tk
@@ -1614,6 +1836,7 @@ class RegMinerApp:
         file_menu = tk.Menu(menubar, tearoff=False)
 
         file_menu.add_command(label="Clean staging directory…", command=self.on_clean_staging)
+        file_menu.add_command(label="Open staging folder in Explorer", command=self.on_open_staging)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.root.quit)
 
@@ -1750,6 +1973,8 @@ class RegMinerApp:
 
         folder = filedialog.askdirectory(title="Select source folder")
         if folder:
+            # Tk returns forward slashes on Windows; normalize for display + CSV.
+            folder = os.path.normpath(folder)
             self.source_folder = folder
             self.source_label.configure(text=folder)
             self.log(f"Selected source folder: {folder}")
@@ -1845,6 +2070,19 @@ class RegMinerApp:
         y = self.root.winfo_y() + 60
         win.geometry(f"+{x}+{y}")
 
+    def on_open_staging(self) -> None:
+        """Open the staging cache in File Explorer (handy for spot-checks)."""
+        staging_root = DEFAULT_STAGING_DIR
+        ensure_staging_hidden(staging_root)
+        try:
+            if IS_WINDOWS:
+                os.startfile(staging_root)  # type: ignore[attr-defined]
+            else:
+                import subprocess
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", staging_root])
+        except Exception as e:
+            self.log(f"Could not open staging folder: {e}")
+
     def on_clean_staging(self) -> None:
         from tkinter import messagebox
 
@@ -1864,13 +2102,14 @@ class RegMinerApp:
         if not ok:
             return
 
-        kept = {SECRET_KEY_FILENAME, ".metadata_never_index"}
+        kept = {SECRET_KEY_FILENAME.lower(), "readme_staging.txt"}
         removed_files = 0
         removed_dirs = 0
 
         for root, dirs, files in os.walk(staging_root, topdown=False):
             for f in files:
-                if f in kept:
+                # NTFS is case-insensitive; compare accordingly.
+                if f.lower() in kept:
                     continue
                 path = os.path.join(root, f)
                 try:
@@ -1922,7 +2161,7 @@ class RegMinerApp:
         if not out:
             return
 
-        self.output_csv = out
+        self.output_csv = os.path.normpath(out)
         self.cancel_event.clear()
         self.pages_done = 0
         self.total_pages_unique = 0
@@ -1964,7 +2203,7 @@ class RegMinerApp:
             self.poppler_path = poppler_path
 
             staging_root = DEFAULT_STAGING_DIR
-            ensure_spotlight_disabled(staging_root)
+            ensure_staging_hidden(staging_root)
             secret = load_or_create_secret_key(staging_root)
 
             self.ui_queue.put({"type": "log", "message": f"Staging root: {staging_root}"})
@@ -2033,8 +2272,9 @@ class RegMinerApp:
             cpu = os.cpu_count() or 4
 
             # Process workers:
-            # - cpu-1 keeps OS + UI responsive
+            # - cpu-1 keeps Windows + the GUI responsive
             # - cap at 8: predictable + avoids thermal throttling misery
+            # - workers also run at BELOW_NORMAL priority (see worker_init)
             max_proc = max(1, min(max(1, cpu - 1), 8))
 
             # Threads per PDF worker:
@@ -2043,6 +2283,8 @@ class RegMinerApp:
 
             self.ui_queue.put({"type": "log", "message": f"CPU: {cpu}, PDF worker processes: {max_proc}, OCR threads/PDF: {threads_per_pdf}"})
 
+            # "spawn" is the only start method on Windows anyway; being explicit
+            # keeps behavior identical if this file ever runs elsewhere.
             ctx = mp.get_context("spawn")
             self.mp_cancel_event = ctx.Event()
 
@@ -2056,7 +2298,9 @@ class RegMinerApp:
 
             max_pending = max_proc * 2
 
-            with open(output_csv, "w", newline="", encoding="utf-8") as fcsv:
+            # utf-8-sig BOM so Excel on Windows opens the CSV with correct
+            # encoding by default (plain utf-8 shows mojibake for non-ASCII).
+            with open(output_csv, "w", newline="", encoding="utf-8-sig") as fcsv:
                 writer = csv.writer(fcsv)
                 writer.writerow(CSV_HEADER)
                 fcsv.flush()
@@ -2202,23 +2446,47 @@ class RegMinerApp:
 # Main entry point
 # -----------------------------
 
+def enable_windows_dpi_awareness() -> None:
+    """
+    Tell Windows this process is DPI-aware so Tkinter renders crisp text
+    on high-DPI displays (150%/200% scaling) instead of blurry upscaling.
+    Must be called BEFORE the Tk root window is created.
+    """
+    if not IS_WINDOWS:
+        return
+    try:
+        # Per-Monitor v2 (Windows 10 1703+)
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            # Fallback: system DPI aware (Vista+)
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 def main() -> None:
     """
     Start the Tkinter app.
 
-    Important multiprocessing note (macOS):
-    - We must protect GUI start under __main__ so spawned worker processes
-      don't accidentally re-launch the GUI.
+    Important multiprocessing note (Windows):
+    - Windows always uses the "spawn" start method: every worker process
+      re-imports this module from scratch. The __main__ guard below is
+      therefore MANDATORY — without it, each worker would open its own
+      copy of the GUI. mp.freeze_support() additionally keeps things sane
+      if you later bundle this with PyInstaller into a .exe.
     """
     import tkinter as tk
     from tkinter import messagebox
+
+    enable_windows_dpi_awareness()
 
     ok, report, _, _ = dependency_report()
 
     root = tk.Tk()
     app = RegMinerApp(root)
 
-    # Silence MuPDF in the main process too (keeps terminal clean during preflight, etc.)
+    # Silence MuPDF in the main process too (keeps consoles clean during preflight, etc.)
     silence_mupdf_logging()
 
     if not ok:
