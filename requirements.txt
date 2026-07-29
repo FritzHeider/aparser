@@ -1,0 +1,17 @@
+# RegMiner runtime dependencies.
+# Versions below are the ones currently installed and working in .venv.
+#
+#   pip install -r requirements.txt
+#
+# tkinter is NOT listed: it ships with the python.org installer on Windows and
+# with python3-tk on Linux. Do not use an "embeddable" or Microsoft Store Python
+# build -- those omit tkinter and the app will not start.
+
+pillow==12.0.0
+pytesseract==0.3.13
+PyMuPDF==1.26.6
+pypdf==6.6.2
+
+# Optional fallback renderer -- only needed if PyMuPDF has no wheel for your
+# Python version. Also requires the Poppler binaries (choco install poppler).
+# pdf2image==1.17.0

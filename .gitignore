@@ -1,0 +1,8 @@
+path
+.venv
+.*
+*.csv
+*.txt
+
+# ...but the dependency list must be tracked (the *.txt rule above hides it).
+!requirements.txt
