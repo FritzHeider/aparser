@@ -146,12 +146,12 @@ def extract_text_from_pdf(path: str, ocr_pool: ThreadPoolExecutor,
     """Extract text with at most max_pending rendered OCR jobs in flight."""
     if max_pending < 1:
         raise ValueError("max_pending must be at least 1")
-        try:
-            doc = pymupdf.open(path)
-        except Exception as e:
-            log(f"Failed to open PDF {path}: {e}")
-            return "", 0, 0
-        futures = deque()
+    try:
+        doc = pymupdf.open(path)
+    except Exception as e:
+        log(f"Failed to open PDF {path}: {e}")
+        return "", 0, 0
+    futures = deque()
     try:
         text_parts: list[str] = []
         ocred = 0
